@@ -1,135 +1,133 @@
-# TraceRL - an LLM-RL library for the era of experience
+# TraceRL
 
-This repo is the result of an ongoing frustration I have had for months with the state of LLM-RL. It is essentially what I wanted during a research project earlier this year, but did not have – a codebase to post-train LLMs with RL built principally with **agentic behavior** in mind, not single-step LLM reasoning. While there are, as of Dec. 2025, many other great codebases for this purpose, I still wanted to share what I have worked on in the last few months, because I believe it to be conceptually quite unique.
+**A library for post-training large language models with reinforcement learning, built for agentic behavior rather than single-step reasoning.**
 
-This year, I spent a lot of time thinking about LLM-RL library design, and how the architecture would have to look like to prototype new ideas quickly and iterate on research. 
+## Motivation
 
-After my latest research project concluded mid-November and without much to do, I decided to rewrite my entire codebase from scratch and make it public.
+This project began out of a recurring frustration with the state of LLM-RL tooling. During a research project earlier this year, I found myself wanting a codebase built principally around agentic workflows — not single-turn reasoning — and unable to find one that matched how I wanted to think about the problem. Several strong frameworks exist for this purpose as of late 2025, but I built TraceRL because its underlying abstractions are, I believe, conceptually distinct from what is already out there.
 
-The codebase follows some design decisions that will be very familiar to those who have already worked with other LLM-RL codebases, but radically departs from other frameworks in other aspects.
+Much of this year went into thinking through what an LLM-RL library's architecture should look like to support fast prototyping and genuine research iteration. When my last research project wrapped up in mid-November, I used the downtime to rewrite the codebase from the ground up and release it publicly.
 
-Let me convince you.
+Some of the design choices here will be familiar to anyone who has worked with other LLM-RL frameworks. Others depart from convention substantially. The sections below explain why.
 
-### Design Decisions
+## Design Philosophy
 
-- It's a **library** – not a *framework*. You can rip out parts and swap in your own as you please – everything is loosely coupled.
-- There is a clear separation between **Agent** and **Environment**
-	- **Environments** are pure state-transition functions which may also emit rewards on state-transition; they are also multi-agent by design.
-	- **Agents** are LLMs with state, placed into a harness that deals with context management, parsing LLM outputs into the format the environment wants it, tools (internal or external) & many other things
-	- The **Interaction Protocol** explicitly defines the agent–env loop. This allows for reusing different agent harnesses with different envs and vice versa. An `InteractionProtocol` has a method named `run()` that returns a list of **Rollouts** – one for each agent perspective.
-- Rollouts capture both **AgentSteps** and **EnvironmentSteps**:
-  - **AgentStep**: Every model call, including internal tool loops. Each has a `TokenTrace` for training.
-  - **EnvironmentStep**: State transitions from `env.step()`. References the AgentSteps that produced the action.
-  - Why? Training needs the full reasoning trace. A ReAct agent might call tools 3 times before outputting an action—all those calls have tokens we want to train on.
-  - Online batching concatenates all AgentSteps in a turn into one training sample (see `CONSIDERATIONS.md`).
-- The **Trainer** asks a **batch source** for the next batch by calling **batch_source.get_next_batch()**. The batch source then yields a batch of **State-Action-Weight** pairs. These are the biggest unit of data that the trainer is concerned with – they are essentially the experience that the agent gathered: the *state*, in which the agent took some *action* and the *weight* we want to attach to this action. This weight can be either the ground-truth reward or the rollout return or the group-relative advantage, among many other things. The trainer thus does not know about the concept of an episode or a rollout.
-	- The batch source can be a dataset for offline RL (like SFT) or, say, a **Rollout Engine** that is connected to a live **vLLM** server for online RL.
-- An **RL algorithm** is then just a strategy that neatly plugs into the trainer. It defines a **Credit Assigner** and a **Loss** – these two concepts are essentially all you need to define (almost) any RL algorithm.
-	- The credit assigner tells us how much credit one state-action (or prompt-completion in LLM lingo) pair receives. For GRPO, this is relative to other rollouts.
-- There are also primitives for **Intra-Batch** control and **Inter-Batch** control
-	- Intra-batch control is how the rollouts in a batch should relate to one another. For instance, GRPO is implemented as an intra-batch control mechanism that takes rollout requests and expands them such that the rollout engine receives each original rollout request `group_size`-many times.
-	- Inter-batch control is for things like curriculum learning or other concepts from classical RL that describe a dependence between batches over the course of training.
+TraceRL is a **library**, not a framework. Components are loosely coupled by design, so individual pieces can be removed or replaced without disturbing the rest of the system.
 
-### Caveat
+**Agents and Environments are strictly separated.**
+- **Environments** are pure state-transition functions that may emit rewards on transition. They support multiple agents by design.
+- **Agents** are LLMs with state, wrapped in a harness responsible for context management, parsing model outputs into the format an environment expects, and coordinating internal or external tools.
+- The **Interaction Protocol** defines the agent–environment loop explicitly, which lets any agent harness pair with any compatible environment. An `InteractionProtocol` exposes a `run()` method that returns a list of **Rollouts**, one per agent perspective.
 
-The codebase is mostly aspirational. It is built for researchers who value clean abstractions, conceptual clarity and hackability. It is neither battle-tested, nor production-grade. It does not aim to replace any other framework. It is best thought of as an intellectual exercise or a form of artistic expression – similar to functional programming.
+**Rollouts capture both AgentSteps and EnvironmentSteps.**
+- An `AgentStep` records every model call, including internal tool loops, and carries a `TokenTrace` used for training.
+- An `EnvironmentStep` records a state transition from `env.step()` and references the `AgentSteps` that produced the action.
+- This distinction exists because training requires the full reasoning trace. A ReAct-style agent might invoke tools several times before producing a final action, and every one of those calls contributes tokens worth training on. Online batching concatenates all `AgentSteps` within a turn into a single training sample; see `CONSIDERATIONS.md` for details.
 
-However, I have found it quite easy to extend this codebase to add new algorithms, agent harnesses or environments using Claude Code or Codex, and I find it a joy to work with. 
+**The Trainer is decoupled from the concept of an episode.**
+The Trainer requests its next batch from a **batch source** via `batch_source.get_next_batch()`, which yields State-Action-Weight triples. The weight may represent a ground-truth reward, a rollout return, a group-relative advantage, or another signal entirely. Because the Trainer only deals in these triples, it has no notion of episodes or rollouts. A batch source can be a static dataset for offline methods like SFT, or a **Rollout Engine** connected to a live vLLM server for online RL.
 
-## Repository layout
+**An RL algorithm is a strategy that plugs into the Trainer.**
+Each algorithm defines a **Credit Assigner** and a **Loss** — together, these two components are sufficient to express nearly any RL algorithm. The credit assigner determines how much credit a given state-action pair (prompt-completion pair, in LLM terms) receives; in GRPO, for instance, credit is computed relative to other rollouts in the group.
 
-If you want to find your way around quickly, there are two main things in here: the library itself, and a set of runnable scripts that show how to use it end-to-end.
+**Batch composition is controlled at two levels.**
+- *Intra-batch control* governs how rollouts within a batch relate to one another. GRPO, for example, is implemented as an intra-batch mechanism that expands each rollout request into `group_size` copies before dispatching them to the rollout engine.
+- *Inter-batch control* governs dependencies across batches over the course of training, covering concepts such as curriculum learning.
 
-- `src/tracerl/`: the actual library. This is where the core abstractions live (agents + context/memory, env interfaces + built-in envs, interaction protocols, inference clients, training/batching, evaluation, and distributed weight pushing).
-- `examples/`: runnable “glue” scripts that assemble the pieces into real training/eval runs. These are meant as starting points and reference implementations.
-- `environments/`: small runnable environments and configs you can import from, or execute directly when you just want to play with an env in isolation.
-- `data/`: small datasets and artifacts used by some examples.
-- `tests/`: unit/integration tests (pytest markers include `integration` and `gpu`).
-- `scripts/`: standalone utilities (e.g., `calibrate_micro_batch.py` for micro-batch sizing; see `scripts/README.md`).
+## A Note on Maturity
 
-If you care about truncation semantics (env time limits vs protocol cutoffs vs model finish reasons), read `CONSIDERATIONS.md`.
+This codebase is best understood as aspirational. It targets researchers who value clean abstractions and conceptual clarity over production hardening, and it does not aim to replace any existing framework. It has not been battle-tested at scale and should be treated as closer to an intellectual exercise than a production system. That said, extending it with new algorithms, agent harnesses, or environments — including with the help of tools like Claude Code or Codex — has been straightforward in practice.
 
-### Logging
+## Repository Layout
 
-- Training stats use canonical prefixes: `train/`, `eval/`, and `perf/` (e.g., `train/loss`, `eval/accuracy`, `perf/gpu_mem_alloc_mb`).
-- `train/step` and `eval/step` are used by loggers to annotate panels and runs.
-- For W&B logging, set `WANDB_PROJECT` to your preferred project name; if unset, it defaults to `TraceRL`.
+The codebase has two main components: the library itself, and a set of runnable scripts demonstrating end-to-end usage.
 
-### Training Knobs (Macro vs Micro)
+| Path | Contents |
+|---|---|
+| `src/tracerl/` | Core library: agents and context management, environment interfaces and built-in environments, interaction protocols, inference clients, training and batching logic, evaluation, and distributed weight pushing. |
+| `examples/` | Reference scripts that assemble the library's components into complete training and evaluation runs. |
+| `environments/` | Standalone environments and configs, importable or runnable in isolation. |
+| `data/` | Small datasets and artifacts used by select examples. |
+| `tests/` | Unit and integration tests (pytest markers include `integration` and `gpu`). |
+| `scripts/` | Standalone utilities, e.g. `calibrate_micro_batch.py` for micro-batch sizing; see `scripts/README.md`. |
 
-- `rollouts_per_update`: number of rollouts per trainer step (must be divisible by `group_size` for GRPO-style grouping).
-- `max_seq_len`: maximum token length for any single sample; trainer raises if exceeded.
-- `micro_token_budget`: max padded tokens per micro-batch; the collator buckets + splits a macro-batch to fit this budget.
+For details on truncation semantics — environment time limits versus protocol cutoffs versus model finish reasons — see `CONSIDERATIONS.md`.
 
-### Examples at a glance
+## Logging
 
-- Tic-Tac-Toe (`examples/tic_tac_toe/`): a small env that's useful for iterating on the full stack without paying a huge sampling bill.
-	- Online RL: `examples/tic_tac_toe/train_tic_tac_toe.py` does LoRA fine-tuning with GRPO-style group-relative credit assignment.
-	- SFT: `examples/tic_tac_toe/sft_tic_tac_toe.py` is the "offline" counterpart; it's useful if you want to bootstrap a policy (format-following, basic competence) before turning on online RL.
-	- Data + eval: `examples/tic_tac_toe/generate_synth_data.py` and `examples/tic_tac_toe/eval_tic_tac_toe_vllm.py`.
+Training statistics use canonical prefixes: `train/`, `eval/`, and `perf/` (for example, `train/loss`, `eval/accuracy`, `perf/gpu_mem_alloc_mb`). The `train/step` and `eval/step` fields are used by loggers to annotate panels and runs. For Weights & Biases logging, set `WANDB_PROJECT` to your preferred project name; it defaults to `TraceRL` if unset.
 
-- GSM8K (`examples/gsm8k/`): a more "standard" QA-shaped workload with training + evaluation scripts (`examples/gsm8k/train_gsm8k.py`, `examples/gsm8k/eval_gsm8k_vllm.py`).
+## Training Configuration
 
-- FSDP2 Math (`examples/fsdp2_training/`): a multi-GPU template showing FSDP2 wrapping, NCCL weight pushes to vLLM, and GRPO-style credit assignment (`examples/fsdp2_training/train_math_fsdp2.py`).
+- `rollouts_per_update`: number of rollouts collected per trainer step. Must be divisible by `group_size` for GRPO-style grouping.
+- `max_seq_len`: maximum token length permitted for any single sample. The trainer raises an error if this is exceeded.
+- `micro_token_budget`: maximum padded tokens allowed per micro-batch. The collator buckets and splits each macro-batch to respect this limit.
 
-- Pipeline RL (`examples/pipeline_rl/`): an actor/learner split over Redis for async sampling (`examples/pipeline_rl/run_actor.py`, `examples/pipeline_rl/run_trainer.py`). This is still experimental.
+## Examples
 
-- Rejection sampling (`examples/rejection_sampling.py`): generate rollouts, filter them, and write training-ready JSONL for offline training.
+**Tic-Tac-Toe** (`examples/tic_tac_toe/`) — a lightweight environment for iterating on the full stack without significant sampling cost.
+- Online RL: `train_tic_tac_toe.py` performs LoRA fine-tuning with GRPO-style group-relative credit assignment.
+- SFT: `sft_tic_tac_toe.py` is the offline counterpart, useful for bootstrapping a policy's format-following and basic competence before enabling online RL.
+- Data and evaluation: `generate_synth_data.py` and `eval_tic_tac_toe_vllm.py`.
 
-### Algorithm Presets
+**GSM8K** (`examples/gsm8k/`) — a more conventional QA-shaped workload, with `train_gsm8k.py` and `eval_gsm8k_vllm.py`.
 
-TraceRL provides several algorithm presets that combine credit assignment with loss functions:
+**FSDP2 Math** (`examples/fsdp2_training/`) — a multi-GPU template demonstrating FSDP2 wrapping, NCCL weight pushes to vLLM, and GRPO-style credit assignment via `train_math_fsdp2.py`.
 
-- **GRPO** (`make_grpo`): Group Relative Policy Optimization with token-level clipped surrogate loss. Default clipping: (0.8, 1.2).
-- **SAPO** (`make_sapo`): Uses a soft sigmoid gate instead of hard clipping. The gate smoothly attenuates off-policy updates while preserving learning signals. Asymmetric temperatures (τ_neg > τ_pos) for stability.
-- **GMPO** (`make_gmpo`): Uses geometric mean of token-level importance ratios instead of arithmetic mean. The geometric mean is less sensitive to outlier tokens, which can help with training stability. Wider default clipping: (e^-0.4, e^0.4) ≈ (0.67, 1.49).
-- **Dr. GRPO** (`make_dr_grpo`): Unbiased GRPO variant without std normalization.
-- **GSPO** (`make_gspo`): Sequence-level importance ratios with geometric mean.
-- **CISPO** (`make_cispo`): Clipped IS-weight optimization that preserves gradients from reflective reasoning tokens.
-- **REINFORCE** (`make_reinforce`): Classic policy gradient with importance sampling correction.
-- **SFT** (`make_sft`): Supervised fine-tuning (behavioral cloning) for cold-start training.
+**Pipeline RL** (`examples/pipeline_rl/`) — an actor/learner split over Redis for asynchronous sampling, via `run_actor.py` and `run_trainer.py`. Still experimental.
+
+**Rejection Sampling** (`examples/rejection_sampling.py`) — generates rollouts, filters them, and writes training-ready JSONL for offline training.
+
+## Algorithm Presets
+
+TraceRL ships several presets that pair a credit assignment strategy with a loss function:
+
+| Preset | Description |
+|---|---|
+| **GRPO** (`make_grpo`) | Group Relative Policy Optimization with token-level clipped surrogate loss. Default clipping range: (0.8, 1.2). |
+| **SAPO** (`make_sapo`) | Uses a soft sigmoid gate in place of hard clipping, smoothly attenuating off-policy updates while preserving learning signal. Uses asymmetric temperatures (τ_neg > τ_pos) for stability. |
+| **GMPO** (`make_gmpo`) | Uses the geometric mean of token-level importance ratios rather than the arithmetic mean, reducing sensitivity to outlier tokens. Wider default clipping range: (e^-0.4, e^0.4) ≈ (0.67, 1.49). |
+| **Dr. GRPO** (`make_dr_grpo`) | An unbiased GRPO variant that omits standard-deviation normalization. |
+| **GSPO** (`make_gspo`) | Sequence-level importance ratios computed via geometric mean. |
+| **CISPO** (`make_cispo`) | Clipped importance-sampling weight optimization that preserves gradients from reflective reasoning tokens. |
+| **REINFORCE** (`make_reinforce`) | Classic policy gradient with an importance sampling correction. |
+| **SFT** (`make_sft`) | Supervised fine-tuning (behavioral cloning) for cold-start training. |
 
 Example usage:
+
 ```python
 from tracerl.training import make_gmpo, GRPORequestStrategy
 
-# Create GMPO algorithm with group size 4
+# Create a GMPO algorithm instance with group size 4
 algo = make_gmpo(group_size=4)
 
-# Use with GRPO request expansion
+# Pair it with GRPO-style request expansion
 request_strategy = GRPORequestStrategy(group_size=4)
 ```
 
-## Token-in Inference (Drift-Free)
+## Token-In Inference (Drift-Free)
 
-TraceRL applies chat templates locally and sends pre-tokenized prompts to the
-vLLM `/v1/completions` endpoint. This keeps training aligned to the exact tokens
-sampled by the model, eliminating drift between training and inference.
+TraceRL applies chat templates locally and sends pre-tokenized prompts directly to the vLLM `/v1/completions` endpoint. This keeps training aligned to the exact tokens sampled by the model, eliminating drift between training and inference.
 
-Key points:
-- Agents require a `ChatTemplate` (see `tracerl.inference.HFChatTemplate`).
-- Provide a shared tokenizer per process to avoid duplicated init costs.
-- Tool calling uses a text parser (e.g., `HermesToolParser`) to extract tool calls
-  from raw completions.
-- Tools have two scopes (see `ToolAgent`):
-  - `tools`: Internal tools executed by the agent (calculator, code interpreter).
-  - `external_tools`: Tools returned to the protocol for handling (delegation, sub-agents).
-- If you need explicit stop token IDs, set them via
-  `VLLMExtensions.extra_body_overrides` (e.g., `{"stop_token_ids": [...]}`).
+Key details:
+- Agents require a `ChatTemplate` instance (see `tracerl.inference.HFChatTemplate`).
+- Use a single shared tokenizer per process to avoid redundant initialization.
+- Tool calling relies on a text parser (for example, `HermesToolParser`) to extract tool calls from raw completions.
+- Tools have two scopes, defined on `ToolAgent`: `tools` (executed internally by the agent, e.g. a calculator or code interpreter) and `external_tools` (returned to the protocol for external handling, e.g. delegation to sub-agents).
+- To set explicit stop token IDs, use `VLLMExtensions.extra_body_overrides`, e.g. `{"stop_token_ids": [...]}`.
 
-### Migration from chat completions API
+### Migrating from the Chat Completions API
 
-The library previously used vLLM's `/v1/chat/completions` endpoint. The new
-token-in API has breaking changes:
+Earlier versions of this library used vLLM's `/v1/chat/completions` endpoint. The token-in API introduces the following breaking changes:
 
-| Old API | New API |
-|---------|---------|
+| Previous API | Current API |
+|---|---|
 | `ChatClient.complete(ChatCompletionRequest)` | `ChatClient.complete_tokens(TokenCompletionRequest)` |
 | `ChatCompletionRequest(messages=...)` | `TokenCompletionRequest(prompt_token_ids=...)` |
 | `Agent(client, model, ctx, parser)` | `Agent(client, model, ctx, parser, chat_template)` |
-| `ToolRequest(tools, tool_choice="auto")` | `ToolRequest(tools)` - tool_choice removed |
+| `ToolRequest(tools, tool_choice="auto")` | `ToolRequest(tools)` — `tool_choice` removed |
 
-The `chat_template` parameter is now **required** on all agents. Create one with:
+The `chat_template` parameter is now required on all agents:
 
 ```python
 from transformers import AutoTokenizer
@@ -144,13 +142,10 @@ chat_template = HFChatTemplate(tokenizer, tool_parser=HermesToolParser())
 
 ## Requirements
 
-- Python 3.12+
-
-- PyTorch >= 2.8.0 with CUDA for training examples
-
-- vLLM server exposing the OpenAI API; NCCL available if you want live weight pushes
-
-- Redis for the pipeline RL actor/trainer example
+- Python 3.12 or later
+- PyTorch 2.8.0 or later, with CUDA, for training examples
+- A vLLM server exposing the OpenAI-compatible API; NCCL is required for live weight pushes
+- Redis, for the pipeline RL actor/trainer example
 
 ## Installation
 
@@ -160,46 +155,33 @@ Using [uv](https://github.com/astral-sh/uv):
 uv sync
 ```
 
-For running example code use:
+To run the example scripts:
 
 ```bash
 uv sync --extra examples
 ```
 
-## TODO
+## Roadmap
 
 ### High Priority
-- Add on-policy distillation
-	- plus a script for the MOPD variant introduced in [MiMo-V2-Flash](https://github.com/XiaomiMiMo/MiMo-V2-Flash/blob/main/paper.pdf)
-- Add a classic Gym-style registry for agent harnesses, environments, and interaction protocols (so they don’t have to be built on the fly).
-   - this will also allow us to create general eval and training scripts instead of hand-crafted ones
-- Use proper FSDP2 wrapping in the training scripts
+- Add on-policy distillation, including a script for the MOPD variant introduced in [MiMo-V2-Flash](https://github.com/XiaomiMiMo/MiMo-V2-Flash/blob/main/paper.pdf).
+- Add a Gym-style registry for agent harnesses, environments, and interaction protocols, removing the need to construct them ad hoc and enabling general-purpose eval and training scripts.
+- Implement proper FSDP2 wrapping throughout the training scripts.
 
 ### Medium Priority
+- Add Single Stream Policy Optimization, as described in [this paper](https://arxiv.org/abs/2509.13232v2).
+- Implement the importance-sampling findings from LLM Data Co.'s research, described [here](https://www.llmdata.com/blog/mismatch-praxis/).
 
-- Add Single Stream Policy Optimization (as described in [this paper](https://arxiv.org/abs/2509.13232v2)).
+### Hierarchical Agents and Delegation
+- Implement a `DelegatingProtocol` for hierarchical agent architectures, where parent agents delegate subtasks to sub-agents via external tools and both parent and child rollouts are collected for training. The supporting infrastructure (`external_tools` and `external_tool_handler`) already exists; see `CONSIDERATIONS.md`. Inspired by [Context-Folding](https://context-folding.github.io/), but implemented at the protocol level.
 
-- Implement the [findings](https://www.llmdata.com/blog/mismatch-praxis/) from the LLM Data co. regarding **importance sampling**:
-
-### Hierarchical Agents & Delegation
-- Implement `DelegatingProtocol` for hierarchical agent architectures
-  - Parent agents can delegate subtasks to sub-agents via external tools
-  - Both parent and child rollouts are collected for training
-  - Infrastructure is ready: `external_tools` + `external_tool_handler` (see `CONSIDERATIONS.md`)
-  - Inspired by [Context-Folding](https://context-folding.github.io/) but at protocol level
-
-### Environments & Agents
-- Build agent harness & environment for Pokemon!
-   - the agent harness and env are fused together in Claude Plays Pokemon: https://github.com/davidhershey/ClaudePlaysPokemonStarter.
-   - we should disentangle them into a re-usable agent harness and the different Pokemon games as environments
-- create [Rustorio](https://github.com/albertsgarde/rustorio) env
-
-
+### Environments and Agents
+- Build an agent harness and environment for Pokémon. The harness and environment are currently fused in [Claude Plays Pokemon](https://github.com/davidhershey/ClaudePlaysPokemonStarter); the goal is to disentangle them into a reusable agent harness paired with separate Pokémon-game environments.
+- Add a [Rustorio](https://github.com/albertsgarde/rustorio) environment.
 
 ### Low Priority
-- Make `scripts/push_to_hub.py` work with `--revision` for uploading different checkpoints.
-- Add a progress bar to eval.
+- Support `--revision` in `scripts/push_to_hub.py` for uploading specific checkpoints.
+- Add a progress bar to the evaluation loop.
 
-### Package changes (very breaking, do only after everything else is done)
-- Improve packaging:
-	- `eval`, `training`, and `batch_gen` should be distinct modules.
+### Package Restructuring (breaking — defer until everything else is complete)
+- Split `eval`, `training`, and `batch_gen` into distinct modules.
